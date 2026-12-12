@@ -1,10 +1,11 @@
-# General
 .DS_Store
 .idea
 
-# Env files
 .env
 
-# Go workspace files
 go.work
 go.work.sum
+
+/bin/
+/artifacts/
+/data/

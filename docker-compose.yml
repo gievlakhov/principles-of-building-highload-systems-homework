@@ -1,0 +1,154 @@
+name: hw4
+
+x-hadoop: &hadoop
+  image: hw4-hadoop:3.4.1
+  pull_policy: never
+  volumes:
+    - artifacts:/artifacts
+
+services:
+  namenode:
+    <<: *hadoop
+    build:
+      context: .
+      dockerfile: hadoop/Dockerfile
+    hostname: namenode
+    command: ["namenode"]
+    ports:
+      - "9870:9870"
+    volumes:
+      - namenode:/data/name
+      - artifacts:/artifacts
+    healthcheck:
+      test: ["CMD-SHELL", "hdfs dfsadmin -safemode get | grep -q 'Safe mode is OFF'"]
+      interval: 10s
+      timeout: 10s
+      retries: 30
+      start_period: 30s
+
+  datanode-1:
+    <<: *hadoop
+    hostname: datanode-1
+    command: ["datanode"]
+    volumes:
+      - datanode-1:/data/data
+    depends_on:
+      namenode:
+        condition: service_started
+
+  datanode-2:
+    <<: *hadoop
+    hostname: datanode-2
+    command: ["datanode"]
+    volumes:
+      - datanode-2:/data/data
+    depends_on:
+      namenode:
+        condition: service_started
+
+  datanode-3:
+    <<: *hadoop
+    hostname: datanode-3
+    command: ["datanode"]
+    volumes:
+      - datanode-3:/data/data
+    depends_on:
+      namenode:
+        condition: service_started
+
+  resourcemanager:
+    <<: *hadoop
+    hostname: resourcemanager
+    command: ["resourcemanager"]
+    ports:
+      - "8088:8088"
+    healthcheck:
+      test: ["CMD-SHELL", "yarn node -list 2>/dev/null | grep -q RUNNING"]
+      interval: 10s
+      timeout: 10s
+      retries: 30
+
+  nodemanager:
+    <<: *hadoop
+    hostname: nodemanager
+    command: ["nodemanager"]
+    volumes:
+      - yarn:/data/yarn
+      - artifacts:/artifacts
+    depends_on:
+      resourcemanager:
+        condition: service_started
+
+  hadoop-init:
+    <<: *hadoop
+    command: ["init"]
+    depends_on:
+      namenode:
+        condition: service_healthy
+      resourcemanager:
+        condition: service_healthy
+
+  clickhouse:
+    image: clickhouse/clickhouse-server:25.3.2.39
+    hostname: clickhouse
+    environment:
+      CLICKHOUSE_DB: analytics
+      CLICKHOUSE_USER: default
+      CLICKHOUSE_PASSWORD: ${CLICKHOUSE_PASSWORD:-local-admin-2026}
+      CLICKHOUSE_DEFAULT_ACCESS_MANAGEMENT: "1"
+    ports:
+      - "8123:8123"
+      - "9000:9000"
+    volumes:
+      - clickhouse:/var/lib/clickhouse
+      - ./clickhouse/init:/docker-entrypoint-initdb.d:ro
+      - ./clickhouse/queries:/queries:ro
+    ulimits:
+      nofile:
+        soft: 262144
+        hard: 262144
+    healthcheck:
+      test:
+        - CMD-SHELL
+        - >-
+          clickhouse-client --password "$$CLICKHOUSE_PASSWORD"
+          --query "SELECT throwIf(count() != 10000000) FROM analytics.events" >/dev/null
+      interval: 15s
+      timeout: 10s
+      retries: 40
+      start_period: 30s
+
+  redis:
+    image: redis:7.4.2-alpine
+    command: ["redis-server", "/usr/local/etc/redis/redis.conf"]
+    volumes:
+      - redis:/data
+      - ./redis/redis.conf:/usr/local/etc/redis/redis.conf:ro
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 5s
+      timeout: 3s
+      retries: 20
+
+  redis-load:
+    image: hw4-go:1.0
+    build:
+      context: .
+      dockerfile: docker/go.Dockerfile
+    command: ["load", "-addr", "redis:6379", "-snapshot", "/artifacts/redis/snapshot.json"]
+    volumes:
+      - artifacts:/artifacts
+    depends_on:
+      redis:
+        condition: service_healthy
+    profiles: ["tools"]
+
+volumes:
+  namenode:
+  datanode-1:
+  datanode-2:
+  datanode-3:
+  yarn:
+  artifacts:
+  clickhouse:
+  redis:
