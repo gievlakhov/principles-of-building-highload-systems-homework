@@ -1,0 +1,243 @@
+name: hw3
+
+x-kafka-env: &kafka-env
+  CLUSTER_ID: MkU3OEVBNTcwNTJENDM2Qk
+  KAFKA_PROCESS_ROLES: broker,controller
+  KAFKA_CONTROLLER_QUORUM_VOTERS: 1@kafka-1:9093,2@kafka-2:9093,3@kafka-3:9093
+  KAFKA_LISTENERS: INTERNAL://:9092,CONTROLLER://:9093,EXTERNAL://:19092
+  KAFKA_LISTENER_SECURITY_PROTOCOL_MAP: INTERNAL:PLAINTEXT,CONTROLLER:PLAINTEXT,EXTERNAL:PLAINTEXT
+  KAFKA_INTER_BROKER_LISTENER_NAME: INTERNAL
+  KAFKA_CONTROLLER_LISTENER_NAMES: CONTROLLER
+  KAFKA_LOG_DIRS: /var/lib/kafka/data
+  KAFKA_AUTO_CREATE_TOPICS_ENABLE: "false"
+  KAFKA_UNCLEAN_LEADER_ELECTION_ENABLE: "false"
+  KAFKA_DEFAULT_REPLICATION_FACTOR: "3"
+  KAFKA_MIN_INSYNC_REPLICAS: "2"
+  KAFKA_OFFSETS_TOPIC_REPLICATION_FACTOR: "3"
+  KAFKA_OFFSETS_TOPIC_NUM_PARTITIONS: "3"
+  KAFKA_TRANSACTION_STATE_LOG_REPLICATION_FACTOR: "3"
+  KAFKA_TRANSACTION_STATE_LOG_MIN_ISR: "2"
+  KAFKA_GROUP_INITIAL_REBALANCE_DELAY_MS: "1000"
+  KAFKA_LOG_RETENTION_HOURS: "168"
+  KAFKA_HEAP_OPTS: -Xms256m -Xmx512m
+
+x-kafka: &kafka
+  image: apache/kafka:4.1.1
+  healthcheck:
+    test: ["CMD-SHELL", "/opt/kafka/bin/kafka-broker-api-versions.sh --bootstrap-server localhost:9092 >/dev/null 2>&1"]
+    interval: 10s
+    timeout: 8s
+    retries: 30
+    start_period: 30s
+  stop_grace_period: 30s
+
+x-go: &go
+  image: hw3-go:1.0
+  build:
+    context: .
+  init: true
+
+x-app-env: &app-env
+  PGHOST: postgres
+  PGPORT: "5432"
+  PGDATABASE: events
+  PGUSER: events
+  PGPASSWORD_FILE: /run/secrets/postgres-password
+  KAFKA_BROKERS: kafka-1:9092,kafka-2:9092,kafka-3:9092
+  CONSUMER_GROUP: events-processor
+  GITHUB_LOGIN: gievlakhov
+  RUN_ID: ${RUN_ID:-baseline}
+
+x-app: &app
+  <<: *go
+  environment: *app-env
+  volumes:
+    - postgres-secret:/run/secrets:ro
+  depends_on:
+    postgres:
+      condition: service_healthy
+    topics-init:
+      condition: service_completed_successfully
+
+x-producer-env: &producer-env
+  <<: *app-env
+  KEY_MODE: ${KEY_MODE:-user_id}
+  PRODUCER_RPS: ${PRODUCER_RPS:-20}
+  USERS_PER_PRODUCER: ${USERS_PER_PRODUCER:-6}
+  EVENTS_PER_PRODUCER: ${EVENTS_PER_PRODUCER:-0}
+
+x-producer: &producer
+  <<: *app
+  command: ["producer"]
+  stop_grace_period: 120s
+
+x-consumer: &consumer
+  <<: *app
+  command: ["consumer"]
+  stop_grace_period: 60s
+
+services:
+  secrets-init:
+    <<: *go
+    user: "0:0"
+    command: ["secrets-init"]
+    volumes:
+      - postgres-secret:/run/secrets
+
+  postgres:
+    image: postgres:17.7-alpine3.22
+    environment:
+      POSTGRES_DB: events
+      POSTGRES_USER: events
+      POSTGRES_PASSWORD_FILE: /run/secrets/postgres-password
+    volumes:
+      - postgres-data:/var/lib/postgresql/data
+      - postgres-secret:/run/secrets:ro
+      - ./deploy/postgres:/docker-entrypoint-initdb.d:ro
+    ports:
+      - "5433:5432"
+    depends_on:
+      secrets-init:
+        condition: service_completed_successfully
+    healthcheck:
+      test: ["CMD", "pg_isready", "-U", "events", "-d", "events"]
+      interval: 5s
+      timeout: 3s
+      retries: 20
+
+  kafka-1:
+    <<: *kafka
+    hostname: kafka-1
+    networks:
+      default:
+        ipv4_address: 172.29.33.11
+    environment:
+      <<: *kafka-env
+      KAFKA_NODE_ID: "1"
+      KAFKA_ADVERTISED_LISTENERS: INTERNAL://kafka-1:9092,EXTERNAL://${KAFKA_ADVERTISED_HOST:-localhost}:19091
+    ports:
+      - "19091:19092"
+    volumes:
+      - kafka-1:/var/lib/kafka/data
+
+  kafka-2:
+    <<: *kafka
+    hostname: kafka-2
+    networks:
+      default:
+        ipv4_address: 172.29.33.12
+    environment:
+      <<: *kafka-env
+      KAFKA_NODE_ID: "2"
+      KAFKA_ADVERTISED_LISTENERS: INTERNAL://kafka-2:9092,EXTERNAL://${KAFKA_ADVERTISED_HOST:-localhost}:19092
+    ports:
+      - "19092:19092"
+    volumes:
+      - kafka-2:/var/lib/kafka/data
+
+  kafka-3:
+    <<: *kafka
+    hostname: kafka-3
+    networks:
+      default:
+        ipv4_address: 172.29.33.13
+    environment:
+      <<: *kafka-env
+      KAFKA_NODE_ID: "3"
+      KAFKA_ADVERTISED_LISTENERS: INTERNAL://kafka-3:9092,EXTERNAL://${KAFKA_ADVERTISED_HOST:-localhost}:19093
+    ports:
+      - "19093:19092"
+    volumes:
+      - kafka-3:/var/lib/kafka/data
+
+  topics-init:
+    image: apache/kafka:4.1.1
+    entrypoint: ["/bin/bash", "/setup/topics.sh"]
+    volumes:
+      - ./deploy/kafka/topics.sh:/setup/topics.sh:ro
+    depends_on:
+      kafka-1:
+        condition: service_healthy
+      kafka-2:
+        condition: service_healthy
+      kafka-3:
+        condition: service_healthy
+
+  producer-1:
+    <<: *producer
+    environment:
+      <<: *producer-env
+      POD: "1"
+
+  producer-2:
+    <<: *producer
+    environment:
+      <<: *producer-env
+      POD: "2"
+
+  producer-3:
+    <<: *producer
+    environment:
+      <<: *producer-env
+      POD: "3"
+
+  consumer-1:
+    <<: *consumer
+    environment:
+      <<: *app-env
+      POD: "1"
+      PROCESSING_DELAY_MS: ${DELAY_1:-20}
+      PAUSE_AFTER_SINK_MS: ${PAUSE_AFTER_SINK_MS:-0}
+
+  consumer-2:
+    <<: *consumer
+    environment:
+      <<: *app-env
+      POD: "2"
+      PROCESSING_DELAY_MS: ${DELAY_2:-20}
+
+  consumer-3:
+    <<: *consumer
+    environment:
+      <<: *app-env
+      POD: "3"
+      PROCESSING_DELAY_MS: ${DELAY_3:-20}
+
+  verify:
+    <<: *app
+    entrypoint: ["verify"]
+    profiles: ["tools"]
+
+  inspect:
+    <<: *app
+    entrypoint: ["inspect"]
+    profiles: ["tools"]
+
+  tests:
+    image: hw3-tests:1.0
+    build:
+      context: .
+      target: build
+    command: ["go", "test", "./..."]
+    environment:
+      <<: *app-env
+      HW3_INTEGRATION: "1"
+    volumes:
+      - postgres-secret:/run/secrets:ro
+    depends_on:
+      postgres:
+        condition: service_healthy
+    profiles: ["tools"]
+
+volumes:
+  postgres-secret:
+  postgres-data:
+  kafka-1:
+  kafka-2:
+  kafka-3:
+
+networks:
+  default:
+    ipam:
+      config:
+        - subnet: 172.29.33.0/24
