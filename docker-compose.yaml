@@ -1,0 +1,139 @@
+name: hw1
+
+x-go: &go
+  image: hw1-go:1.0
+  build:
+    context: .
+  init: true
+
+x-app: &app
+  <<: *go
+  command: ["app"]
+  healthcheck:
+    test: ["CMD", "wget", "-q", "-O", "/dev/null", "http://127.0.0.1:8080/healthz"]
+    interval: 5s
+    timeout: 3s
+    retries: 12
+  restart: unless-stopped
+
+services:
+  secrets-init:
+    <<: *go
+    user: "0:0"
+    command:
+      - /bin/sh
+      - -ec
+      - install -d -m 700 -o 472 -g 472 /run/admin /run/token; secrets-init; chown 472:472 /run/admin/password
+    volumes:
+      - grafana-admin:/run/admin
+      - grafana-token:/run/token
+
+  app-1:
+    <<: *app
+    environment:
+      DEPLOYMENT: items
+      DATACENTER: dc-1
+      POD: "1"
+      DEMO_MODE: "true"
+    ports:
+      - "8081:8080"
+
+  app-2:
+    <<: *app
+    environment:
+      DEPLOYMENT: items
+      DATACENTER: dc-2
+      POD: "2"
+      DEMO_MODE: "true"
+    ports:
+      - "8082:8080"
+
+  victoriametrics:
+    image: victoriametrics/victoria-metrics:v1.131.0
+    command:
+      - -promscrape.config=/etc/victoriametrics/scrape.yaml
+      - -storageDataPath=/storage
+      - -retentionPeriod=7d
+    volumes:
+      - ./deploy/victoriametrics/scrape.yaml:/etc/victoriametrics/scrape.yaml:ro
+      - metrics-data:/storage
+    ports:
+      - "8428:8428"
+    healthcheck:
+      test: ["CMD", "wget", "-q", "-O", "/dev/null", "http://127.0.0.1:8428/health"]
+      interval: 5s
+      timeout: 3s
+      retries: 12
+    restart: unless-stopped
+
+  grafana:
+    image: grafana/grafana:12.3.1
+    user: "472:472"
+    environment:
+      GF_SECURITY_ADMIN_USER: admin
+      GF_SECURITY_ADMIN_PASSWORD__FILE: /run/admin/password
+      GF_USERS_ALLOW_SIGN_UP: "false"
+      GF_ANALYTICS_REPORTING_ENABLED: "false"
+      GF_ANALYTICS_CHECK_FOR_UPDATES: "false"
+      GF_ANALYTICS_CHECK_FOR_PLUGIN_UPDATES: "false"
+    volumes:
+      - grafana-admin:/run/admin:ro
+      - grafana-data:/var/lib/grafana
+      - ./deploy/grafana/datasources.yaml:/etc/grafana/provisioning/datasources/datasources.yaml:ro
+    ports:
+      - "3000:3000"
+    depends_on:
+      secrets-init:
+        condition: service_completed_successfully
+    healthcheck:
+      test: ["CMD", "wget", "-q", "-O", "/dev/null", "http://127.0.0.1:3000/api/health"]
+      interval: 5s
+      timeout: 3s
+      retries: 24
+      start_period: 15s
+    restart: unless-stopped
+
+  grafana-bootstrap:
+    <<: *go
+    command: ["grafana-bootstrap"]
+    volumes:
+      - grafana-admin:/run/admin:ro
+      - grafana-token:/run/token
+    depends_on:
+      grafana:
+        condition: service_healthy
+
+  dashboard-generator:
+    <<: *go
+    command: ["dashboard-generator"]
+    volumes:
+      - grafana-token:/run/token:ro
+    depends_on:
+      grafana-bootstrap:
+        condition: service_completed_successfully
+      app-1:
+        condition: service_healthy
+      app-2:
+        condition: service_healthy
+      victoriametrics:
+        condition: service_healthy
+
+  loadgen:
+    <<: *go
+    command:
+      - loadgen
+      - -start-rps=1
+      - -rps=${LOAD_RPS:-30}
+      - -ramp=${LOAD_RAMP:-1m}
+      - -errors=${LOAD_ERRORS:-0.15}
+      - -workers=16
+    depends_on:
+      dashboard-generator:
+        condition: service_completed_successfully
+    restart: unless-stopped
+
+volumes:
+  grafana-admin:
+  grafana-token:
+  grafana-data:
+  metrics-data:
